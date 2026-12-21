@@ -1,5 +1,9 @@
+# Base image, defined once for both stages. Floating tag: each rebuild picks up the latest
+# Python 3.15 patch and Alpine release.
+ARG PYTHON_IMAGE=python:3.15-alpine
+
 # Build stage
-FROM python:3.11-alpine AS builder
+FROM ${PYTHON_IMAGE} AS builder
 
 WORKDIR /app
 
@@ -11,7 +15,7 @@ COPY requirements.txt .
 RUN pip3 install --user -r requirements.txt
 
 # Final stage
-FROM python:3.11-alpine
+FROM ${PYTHON_IMAGE}
 
 WORKDIR /app
 

@@ -84,6 +84,9 @@ assert(type(containers) == list)
 
 docker_client = docker.from_env()
 
+# Last logged failure message per rule, so repeated polls don't spam the log.
+_failed_rules: dict = {}
+
 @dataclass(eq=True, frozen=True, order=True)
 class UPNPRule:
     @staticmethod
@@ -151,7 +154,7 @@ class UPNPContainerProcessor:
         self.load_existing_rules()
         self.load_desired_rules()
         for rule in self.desired_rules:
-            self.forward(rule)
+            self.safe_forward(rule)
 
     def load_existing_rules(self):
         index = 0
@@ -288,6 +291,55 @@ class UPNPContainerProcessor:
             )
         log.debug("DONE")
 
+    def describe_holder(self, rule: UPNPRule) -> str:
+        """Best-effort lookup of what currently holds the rule's external port."""
+        try:
+            current = self.upnp.getspecificportmapping(
+                rule.external_port, rule.protocol.upper()
+            )
+        except Exception:
+            return ""
+        if not current:
+            return ""
+        try:
+            return f" (currently mapped to {current[0]}:{current[1]}, '{current[2]}')"
+        except Exception:
+            return f" (currently mapped: {current})"
+
+    def safe_forward(self, rule: UPNPRule) -> None:
+        """Forward one rule; a failure is logged but never stops other rules."""
+        key = (rule.container_name, rule.protocol, rule.external_port)
+        try:
+            self.forward(rule)
+        except Exception as e:
+            summary = (
+                f"container '{rule.container_name}': failed to map external "
+                f"{rule.external_port}/{rule.protocol} -> "
+                f"{rule.internal_ip}:{rule.internal_port}"
+            )
+            if "ConflictInMappingEntry" in str(e) or "ConflictInMappingEntry" in repr(e):
+                detail = (
+                    "external port is already mapped to another host"
+                    + self.describe_holder(rule)
+                )
+            else:
+                detail = f"{type(e).__name__}: {e}"
+            message = f"{summary}: {detail}"
+            # Only warn when the failure is new or changed, not on every poll.
+            if _failed_rules.get(key) != message:
+                _failed_rules[key] = message
+                log.warning("%s", message)
+            else:
+                log.debug("%s", message)
+        else:
+            if _failed_rules.pop(key, None) is not None:
+                log.info(
+                    "container '%s': external %s/%s is now mapped successfully",
+                    rule.container_name,
+                    rule.external_port,
+                    rule.protocol,
+                )
+
 
 def update() -> None:
     log.debug(f"Finding all containers with label '{label}' set...")
@@ -304,23 +356,28 @@ def poll() -> None:
         log.debug(f"Sleeping for {duration} seconds...")
         time.sleep(duration)
 
-def handle_sig(signum: signal.Signals, frame):
-    log.info("Received %s signal. Exiting...", signum.name)
+def handle_sig(signum: int, frame):
+    log.info("Received %s signal. Exiting...", signal.Signals(signum).name)
     sys.exit(0)
 
 
-signal.signal(signal.SIGTERM, handle_sig)
-signal.signal(signal.SIGINT, handle_sig)
+def main() -> None:
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
 
-try:
-    match command:
-        case "update":
-            update()
-        case "poll":
-            poll()
-        case _:
-            log.error(f"Error: '{command}' is not a valid command.")
-            sys.exit(1)
-except Exception as e:
-    log.error(f"Error: %s", str(e), exc_info=e)
-    sys.exit(1)
+    try:
+        match command:
+            case "update":
+                update()
+            case "poll":
+                poll()
+            case _:
+                log.error(f"Error: '{command}' is not a valid command.")
+                sys.exit(1)
+    except Exception as e:
+        log.error(f"Error: %s", str(e), exc_info=e)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
